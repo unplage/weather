@@ -11,7 +11,7 @@
 - 和风天气 API 的 Host 与 Key 由用户在 UI 齿轮设置中自行填写，存于 `localStorage` 的 `qweather_host` / `qweather_key`。
 - **鉴权固定 query `?key=`**（`schema_version` v3 迁移强制 `qweather_auth=query`）。**勿再默认 header `X-QW-Api-Key`**：自定义头经 SW 重发要 CORS 预检，易整批 `network_error`/401，表现为「天气数据加载失败」。
 - Host 是控制台的专属域名（如 `https://m33wt3jj26.re.qweatherapi.com`），**不是** `devapi.qweather.com`。`getQweatherHost`/`saveSettings`/`probeQweather` 会自动给漏填 scheme 的 Host 补 `https://`。
-- **定位看门狗**（`LOCATE_WATCHDOG_MS` 15s）：GPS 权限弹窗挂起或回调丢失时强制走 IP→lastCity→手动搜索，避免一直「定位中...」；定位成功后先出天气、`fetchCityName` 异步改名，不阻塞首屏。
+- **自动定位必须高精度优先**：`watchPosition({ enableHighAccuracy: true, maximumAge: 0 })`，**勿用 `enableHighAccuracy: false` 的网络定位**（会落到运营商出口/邻市，是「打开后总定位到别城」的主因）。**不要拿到第一个回调就 `clearWatch`**：网络/基站首包精度很差，会锁死错城；用 `LOCATE_GOOD_ACCURACY`（200m）判定可信，差于 `LOCATE_USABLE_ACCURACY`（5km）直接丢弃，低精度结果只在 15s 看门狗兜底时采用并显示 `#locHint` + toast；真 GPS 稍后到达仍覆盖。看门狗（`LOCATE_WATCHDOG_MS` 15s）非主动定位时走 lastCity→IP→手动搜索兜底，但**不终止 GPS 监听**。**IP 定位只能展示、绝不写入 `lastCity`**（运营商出口 IP 常指到省会/机房），城市名需标注「网络定位」。**主动点 📍（`getCurrentPosition({fresh:true})`）失败时不得用 lastCity/IP 冒充当前位置**；权限被拒（code=1）同样明确提示，不静默回退。低精度坐标也不写入 `lastCity`/最近城市，避免错城固化。定位成功后先出天气、`fetchCityName` 异步改名（带坐标版本校验，防旧地名覆盖新定位），不阻塞首屏。
 - **核心三接口（current/hourly/daily）全失败时 toast 带真实错误码**（`coreAllBad`/`errCode`），勿只留笼统文案。
 - **`buildApiUrl` 必须自吞 `new URL` 异常**（旧版字符串拼接不抛，改 `new URL` 后一旦 Host 异常会整批 `Promise.all` 打进 catch，表现为「天气数据加载失败」）；`fetchAqi` 单路失败返回 `{code:'network_error'}` 勿 reject；渲染走 `safeRender` 单块兜底。
 - `app.js` 中"未配置直接拦截、不再 fallback 到 devapi"是故意行为，不要当 bug 修复。
@@ -38,7 +38,7 @@
 - **分钟降水**：仅覆盖中国大陆；`403/404/400` 或空数据且 `outOfChina` 时文案「该地区暂不支持…」，勿当网络错误。
 
 ## 服务工作者（sw.js）
-- `CACHE_NAME` 末尾版本号（当前 `v14`）在**每次修改应用代码时都必须递增**，否则浏览器喂旧缓存。这是最常见的坑。
+- `CACHE_NAME` 末尾版本号（当前 `v17`）在**每次修改应用代码时都必须递增**，否则浏览器喂旧缓存。这是最常见的坑。
 - `BASE_PATH` 动态取自 `self.location.pathname`，适配任意子路径，勿硬编码。
 - 预缓存含 `index.html` / `styles.css` / `app.js` / `manifest.json`，**必须用 `new Request(url, { cache: 'reload' })` 绕过 HTTP 缓存**（GitHub Pages `max-age=600` 会把旧 app.js 塞进新 SW 缓存）。
 - 缓存策略：导航 = 网络优先回退缓存；**同源 JS/CSS = 网络优先**（在线永远吃到新版，防 SW 旧缓存卡死）；`cdn.jsdelivr.net` 图标字体 = 缓存优先；**天气 API（qweatherapi.com / qweather.com / api.bigdatacloud.net，跨域）= 统一 5 分钟 TTL**：

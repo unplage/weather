@@ -7,9 +7,13 @@
   <!-- CSP：仅允许本站 + 和风 CDN + bigdatacloud 定位；inline-script 因 clear.html 独立页不在此列 -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; style-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net; img-src 'self' data: https:; connect-src 'self' https://*.qweatherapi.com https://*.qweather.com https://api.bigdatacloud.net https://cdn.jsdelivr.net; font-src 'self' data: https://cdn.jsdelivr.net; manifest-src 'self'; worker-src 'self'">
   <link rel="manifest" href="./manifest.json">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <meta name="theme-color" content="#1E88E5">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="随行天气">
 
   <!-- 和风天气图标库 -->
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/qweather-icons@1.8.0/font/qweather-icons.css" integrity="sha384-TsXGvarQaEKM+t5lcNuENHRayesPS+C36oZcteKU7Iy3TYMudT/Ygs7IJKsAJJwC" crossorigin="anonymous">
@@ -17,6 +21,7 @@
 </head>
 <body>
 <a class="skip-link" href="#app">跳到主要内容</a>
+<div class="offline-banner" id="offlineBanner" role="status" aria-live="polite" hidden>📴 离线模式：正在显示缓存数据</div>
 <div class="container" id="app">
   <header class="city-bar">
     <div class="city-info">
@@ -28,7 +33,7 @@
       <div class="search-wrap">
         <div class="search-box" role="search">
           <label class="visually-hidden" for="searchInput">搜索城市</label>
-          <input type="text" id="searchInput" placeholder="搜索城市" autocomplete="off" aria-label="搜索城市">
+          <input type="text" id="searchInput" placeholder="搜索城市" autocomplete="off" autocapitalize="off" enterkeyhint="search" inputmode="search" aria-label="搜索城市">
           <button id="searchBtn" type="button" aria-label="搜索">🔍</button>
         </div>
         <div class="search-error" id="searchError" role="alert" aria-live="assertive"></div>
@@ -43,7 +48,17 @@
       <button class="cache-badge" id="cacheBadge" type="button" style="display:none;" title="当前为缓存数据，点击强制刷新">缓存</button>
       <button class="refresh-btn" id="refreshBtn" type="button" aria-label="刷新天气数据">⟳</button>
       <button class="settings-btn" id="installBtn" type="button" title="安装应用" aria-label="安装应用" style="display:none; width:36px; height:36px; font-size:18px;">⬇️</button>
+      <div class="more-wrap">
+        <button class="settings-btn more-btn" id="moreBtn" type="button" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-expanded="false" style="display:none; width:36px; height:36px; font-size:18px;">⋯</button>
+        <div class="more-menu" id="moreMenu" role="menu" hidden>
+          <button type="button" role="menuitem" data-more="unit">温度单位 <span id="moreUnitLabel">°C</span></button>
+          <button type="button" role="menuitem" data-more="theme">深色 / 浅色 <span id="moreThemeLabel">🌙</span></button>
+          <button type="button" role="menuitem" data-more="cities">我的城市</button>
+          <button type="button" role="menuitem" data-more="install" id="moreInstall" hidden>安装应用</button>
+        </div>
+      </div>
     </div>
+    <div class="loc-hint" id="locHint" role="status" aria-live="polite" hidden></div>
   </header>
 
   <!-- 预警卡片 -->
@@ -134,6 +149,13 @@
 <div class="settings-overlay" id="settingsOverlay">
   <div class="settings-panel" role="dialog" aria-modal="true" aria-label="和风天气设置">
     <h3>⚙️ 和风天气设置</h3>
+    <p class="settings-intro">首次使用需填写和风天气的<strong>专属 API Host</strong>与 <strong>API Key</strong>，两者都来自
+      <a href="https://console.qweather.com/setting/" target="_blank" rel="noopener noreferrer">控制台</a>，缺一不可。</p>
+    <div class="settings-steps" aria-hidden="true">
+      <span>① 控制台创建项目</span>
+      <span>② 复制 Host 与 Key</span>
+      <span>③ 粘贴并保存</span>
+    </div>
     <div class="form-error" id="settingsError" role="alert"></div>
     <div class="form-success" id="settingsSuccess" role="status"></div>
     <label for="apiHostInput">API Host（专属域名）</label>
@@ -143,6 +165,7 @@
     <label for="apiKeyInput">API Key</label>
     <input type="password" id="apiKeyInput" placeholder="您的和风天气 Key" autocomplete="off" spellcheck="false" aria-describedby="keyHint">
     <div class="hint" id="keyHint">鉴权使用请求参数 <code>?key=</code>（与 SW 缓存键剥离兼容）；保存时会自动校验</div>
+    <div class="hint security-hint">🔒 Key 仅保存在本机 localStorage，不会上传；公共设备请勿保存。</div>
 
     <div class="settings-actions">
       <button class="btn-secondary" id="cancelSettingsBtn" type="button">取消</button>

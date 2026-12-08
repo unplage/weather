@@ -78,10 +78,9 @@ function fmtTemp(c, { withUnit = false } = {}) {
   if (c == null || isNaN(c)) return withUnit ? '--' : '--';
   const unit = getTempUnit();
   const v = unit === 'f' ? cToF(c) : c;
-  const n = Math.round(v * 10) / 10;
-  const shown = Number.isInteger(n) ? String(n) : n.toFixed(1);
-  if (!withUnit) return shown;
-  return unit === 'f' ? `${shown}°F` : `${shown}°C`;
+  const n = Math.round(v);
+  if (!withUnit) return String(n);
+  return unit === 'f' ? `${n}°F` : `${n}°C`;
 }
 function tempUnitLabel() { return getTempUnit() === 'f' ? '°F' : '°C'; }
 
@@ -91,19 +90,23 @@ function getTheme() {
   if (t === 'dark' || t === 'light') return t;
   return (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) ? 'dark' : 'light';
 }
-function setTheme(theme) {
-  if (theme === 'dark') localStorage.setItem('theme', 'dark');
-  else localStorage.removeItem('theme');
-  document.documentElement.setAttribute('data-theme', getTheme());
-  const themeColor = theme === 'dark' ? '#0f172a' : '#1E88E5';
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) meta.setAttribute('content', themeColor);
+function hasThemeOverride() {
+  const t = localStorage.getItem('theme');
+  return t === 'dark' || t === 'light';
 }
-function applyInitialTheme() {
+function applyTheme() {
   document.documentElement.setAttribute('data-theme', getTheme());
   const themeColor = getTheme() === 'dark' ? '#0f172a' : '#1E88E5';
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', themeColor);
+}
+function setTheme(theme) {
+  if (theme === 'dark' || theme === 'light') localStorage.setItem('theme', theme);
+  else localStorage.removeItem('theme');
+  applyTheme();
+}
+function applyInitialTheme() {
+  applyTheme();
 }
 applyInitialTheme();
 
@@ -142,14 +145,33 @@ function pushRecent(c) {
   list.unshift(entry);
   saveRecents(list);
 }
+function removeRecent(c) {
+  const list = getRecents().filter(r => cityKey(r) !== cityKey(c));
+  saveRecents(list);
+  renderCitiesPanel();
+}
 
 // ========== 429 限额冷却（优化 #12）==========
-let quotaCooldownUntil = 0;
+const QUOTA_COOLDOWN_KEY = 'quota_cooldown_until';
+let quotaCooldownUntil = (() => {
+  try { return parseInt(localStorage.getItem(QUOTA_COOLDOWN_KEY) || '0', 10) || 0; }
+  catch (e) { return 0; }
+})();
 function noteQuotaHit() {
   quotaCooldownUntil = Date.now() + 60 * 1000;
+  try { localStorage.setItem(QUOTA_COOLDOWN_KEY, String(quotaCooldownUntil)); } catch (e) { /* 忽略 */ }
   showToast('请求过于频繁（429），已进入 1 分钟冷却', { type: 'error', ms: 5000 });
 }
-function inQuotaCooldown() { return Date.now() < quotaCooldownUntil; }
+function inQuotaCooldown() {
+  if (Date.now() >= quotaCooldownUntil) {
+    if (quotaCooldownUntil) {
+      quotaCooldownUntil = 0;
+      try { localStorage.removeItem(QUOTA_COOLDOWN_KEY); } catch (e) { /* 忽略 */ }
+    }
+    return false;
+  }
+  return true;
+}
 
 // ========== Toast（优化 #12 / #13）==========
 function showToast(message, { type = '', ms = 3500, actions = [] } = {}) {
@@ -203,9 +225,15 @@ let hourlyExpanded = false;
 let dailyExpanded = false;
 let hourlyHours = 24;
 let dailyDays = 7;
+// 最近一次成功渲染的数据（单位切换等本地操作直接复用，避免重复打 API）
+let lastPayload = null;
+let activeLoads = 0;
+let installPromptAvailable = false;
+let manualInstallAvailable = false;
 
 // DOM 元素
 const cityNameEl = document.getElementById('cityName');
+const locHintEl = document.getElementById('locHint');
 const tempNowEl = document.getElementById('tempNow');
 const weatherDescEl = document.getElementById('weatherDesc');
 const highLowEl = document.getElementById('highLow');
@@ -249,6 +277,13 @@ const citiesPanel = document.getElementById('citiesPanel');
 const citiesBtn = document.getElementById('citiesBtn');
 const citiesList = document.getElementById('citiesList');
 const searchError = document.getElementById('searchError');
+const offlineBanner = document.getElementById('offlineBanner');
+const moreBtn = document.getElementById('moreBtn');
+const moreMenu = document.getElementById('moreMenu');
+const moreUnitLabel = document.getElementById('moreUnitLabel');
+const moreThemeLabel = document.getElementById('moreThemeLabel');
+const moreInstall = document.getElementById('moreInstall');
+const citiesCloseBtn = document.getElementById('citiesCloseBtn');
 
 // 设置面板
 const settingsOverlay = document.getElementById('settingsOverlay');
@@ -289,6 +324,11 @@ function extractDate(timeStr) {
 }
 function coord2(v) {
   return Math.round(parseFloat(v) * 100) / 100;
+}
+// 反查城市名用更高精度（约 10m），避免粗坐标把「最近城市」落到邻市；
+// 天气请求仍用 coord2（约 1km）以复用 SW 同城缓存，避免 GPS 抖动击穿配额。
+function coordFine(v) {
+  return Math.round(parseFloat(v) * 10000) / 10000;
 }
 
 // ========== WGS-84 → GCJ-02（优化 #4）==========
@@ -437,9 +477,10 @@ function renderFooter() {
       attrList = document.createElement('ul');
       attrList.id = 'attrList';
       attrList.className = 'attr-list';
-      footerEl.appendChild(attrList);
     }
     attrList.innerHTML = '';
+    // innerHTML='' 会把旧的 attrList 从 DOM 摘掉，这里必须重新挂载（保留 .open 状态）
+    footerEl.appendChild(attrList);
     attributionParts.slice(1).forEach(p => {
       const li = document.createElement('li');
       li.textContent = p;
@@ -568,7 +609,7 @@ async function fetchCityName(lat, lon) {
   const base = host.replace(/\/+$/, '');
   const c = wgs84ToGcj02(lat, lon);
   const url = buildApiUrl(base, '/geo/v2/city/lookup', {
-    location: `${coord2(c.lon)},${coord2(c.lat)}`,
+    location: `${coordFine(c.lon)},${coordFine(c.lat)}`,
     lang: 'zh-hans'
   });
   try {
@@ -583,8 +624,7 @@ async function fetchCityName(lat, lon) {
   }
 }
 
-// ========== 搜索城市（优化 #10：防抖 + 行内错误）==========
-let searchDebounceTimer = 0;
+// ========== 搜索城市（Enter / 按钮显式触发 + 行内错误）==========
 function showSearchError(msg) {
   if (!searchError) return;
   searchError.textContent = msg;
@@ -601,6 +641,7 @@ function applyChosenCity(r) {
   currentLon = coord2(parseFloat(r.lon));
   currentCityName = r.name;
   cityNameEl.innerText = currentCityName;
+  setLocHint('');
   weatherLoaded = true;
   userChoseCity = true;
   localStorage.setItem('userChoseCity', '1');
@@ -620,12 +661,12 @@ function showCityPicker(list) {
     btn.type = 'button';
     btn.textContent = [r.name, r.admin, r.country].filter(Boolean).join(' · ');
     btn.onclick = () => {
-      cityPickerOverlay.classList.remove('active');
+      closeDialog(cityPickerOverlay);
       applyChosenCity(r);
     };
     cityPickerList.appendChild(btn);
   });
-  cityPickerOverlay.classList.add('active');
+  openDialog(cityPickerOverlay);
 }
 
 async function searchCity(query) {
@@ -675,7 +716,7 @@ function renderCitiesPanel() {
   const recents = getRecents();
   citiesList.innerHTML = '';
 
-  const mkRow = (c, { star = false } = {}) => {
+  const mkRow = (c, { star = false, removable = false } = {}) => {
     const row = document.createElement('div');
     row.className = 'city-row';
     const btn = document.createElement('button');
@@ -684,7 +725,7 @@ function renderCitiesPanel() {
     btn.textContent = c.name;
     btn.setAttribute('aria-current', cityKey(c) === cityKey(current) ? 'true' : 'false');
     btn.onclick = () => {
-      citiesPanel.classList.remove('active');
+      closeDialog(citiesPanel);
       applyChosenCity(c);
     };
     row.appendChild(btn);
@@ -696,6 +737,15 @@ function renderCitiesPanel() {
       s.setAttribute('aria-label', isFavorite(c) ? `取消收藏 ${c.name}` : `收藏 ${c.name}`);
       s.onclick = () => toggleFavorite(c);
       row.appendChild(s);
+    }
+    if (removable) {
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'city-star city-del';
+      del.textContent = '×';
+      del.setAttribute('aria-label', `从最近中删除 ${c.name}`);
+      del.onclick = () => removeRecent(c);
+      row.appendChild(del);
     }
     return row;
   };
@@ -721,7 +771,7 @@ function renderCitiesPanel() {
     citiesList.appendChild(t);
     recents.forEach(c => {
       if (cityKey(c) === cityKey(current)) return;
-      citiesList.appendChild(mkRow(c, { star: true }));
+      citiesList.appendChild(mkRow(c, { star: true, removable: true }));
     });
   }
 }
@@ -729,6 +779,19 @@ function renderCitiesPanel() {
 // ========== 定位 ==========
 // 定位看门狗：权限弹窗挂起或个别浏览器不回调 timeout 时，强制走回退链，避免一直「定位中...」
 const LOCATE_WATCHDOG_MS = 15000;
+const LOCATE_GOOD_ACCURACY = 200;   // 米：达到该精度才视为可信 GPS
+const LOCATE_USABLE_ACCURACY = 5000; // 米：差于此精度视为不可用，继续等待更好结果
+
+function setLocHint(text) {
+  if (!locHintEl) return;
+  if (text) {
+    locHintEl.textContent = text;
+    locHintEl.hidden = false;
+  } else {
+    locHintEl.textContent = '';
+    locHintEl.hidden = true;
+  }
+}
 
 function restoreLastCity() {
   const lastCity = localStorage.getItem('lastCity');
@@ -753,19 +816,20 @@ function fallbackToLastCity() {
   return restoreLastCity();
 }
 
-async function getIpLocation() {
+async function getIpLocation(shouldAbort) {
   if (userChoseCity) return false;
   try {
     const data = await safeFetchJson('https://api.bigdatacloud.net/data/reverse-geocode-client?localityLanguage=zh');
-    if (userChoseCity) return false;
+    if (userChoseCity || (shouldAbort && shouldAbort())) return false;
     if (data && data.latitude != null && data.longitude != null) {
       currentLat = data.latitude;
       currentLon = data.longitude;
-      currentCityName = data.city || data.locality || data.principalSubdivision || '当前位置';
+      const ipName = data.city || data.locality || data.principalSubdivision || '当前位置';
+      currentCityName = `${ipName}（网络定位）`;
       cityNameEl.innerText = currentCityName;
-      try {
-        localStorage.setItem('lastCity', JSON.stringify({ lat: currentLat, lon: currentLon, name: currentCityName }));
-      } catch (e) { /* 隐私模式忽略 */ }
+      setLocHint('网络定位，可能不准；可点 📍 重新定位');
+      // 注意：IP 定位是运营商出口 IP，常指到省会/机房所在城市，绝不能写入 lastCity，
+      // 否则下次兜底会反复复用错误城市。真实 GPS 稍后到达仍会覆盖这里。
       weatherLoaded = true;
       loadAllWeather();
       return true;
@@ -776,36 +840,126 @@ async function getIpLocation() {
   return false;
 }
 
-function getCurrentPosition() {
-  let settled = false;
+function getCurrentPosition(opts) {
+  const fresh = !!(opts && opts.fresh); // 用户主动点 📍：失败时不要拿旧城市/IP 冒充当前位置
+  setLocHint('');
+  let accepted = false;      // 是否已采用某个坐标（可能是低精度）
+  let exact = false;         // 是否已采用可信精度
+  let fallbackShown = false; // 是否已展示兜底
+  let watchId = 0;
   let watchdogTimer = 0;
-  const clearWatchdog = () => { clearTimeout(watchdogTimer); watchdogTimer = 0; };
+  let hardStopTimer = 0;
+  let bestPos = null;
+  let bestAcc = Infinity;
 
-  const tryFallbacks = (err) => {
-    if (settled) return;
-    settled = true;
-    clearWatchdog();
-    console.warn('定位失败:', err);
-    if (userChoseCity) return;
+  const cleanup = () => {
+    if (watchId && navigator.geolocation) {
+      navigator.geolocation.clearWatch(watchId);
+      watchId = 0;
+    }
+    if (watchdogTimer) { clearTimeout(watchdogTimer); watchdogTimer = 0; }
+    if (hardStopTimer) { clearTimeout(hardStopTimer); hardStopTimer = 0; }
+  };
+
+  const accuracyOf = (pos) => {
+    const raw = pos && pos.coords ? pos.coords.accuracy : null;
+    if (raw == null || raw === '') return null;
+    const a = Number(raw);
+    return isFinite(a) ? a : null;
+  };
+
+  const showPermissionHelp = () => {
+    cityNameEl.innerText = '📍 定位权限被拒绝，请允许或手动搜索';
+    setLocHint('定位权限被拒绝：请在浏览器/系统设置中允许定位后点 📍 重试');
+    weatherLoaded = false;
+    showToast('定位权限被拒绝：请在浏览器/系统设置中允许定位，然后点 📍 重试', { type: 'error', ms: 9000 });
+  };
+
+  // 采用坐标：低精度结果只在看门狗兜底时采用，并明确提示可能不准
+  const applyPos = (pos, force) => {
+    if (userChoseCity) { cleanup(); return; }
+    const c = pos && pos.coords;
+    if (!c || c.latitude == null || c.longitude == null) return;
+    const acc = accuracyOf(pos);
+    const isExact = acc == null || acc <= LOCATE_GOOD_ACCURACY;
+    if (!isExact && !force) return;
+    if (accepted && exact) return; // 已有可信结果，忽略后续
+    accepted = true;
+    if (isExact) { exact = true; cleanup(); }
+    const lat = c.latitude;
+    const lon = c.longitude;
+    currentLat = lat;
+    currentLon = lon;
+    currentCityName = '当前位置';
     cityNameEl.innerText = '定位中...';
-    getIpLocation().then(ok => {
-      if (userChoseCity) return;
-      if (!ok && !fallbackToLastCity()) {
+    weatherLoaded = true;
+    if (isExact) {
+      setLocHint('');
+    } else {
+      const accText = acc >= 1000 ? `${(acc / 1000).toFixed(1)} 公里` : `${Math.round(acc)} 米`;
+      setLocHint(`定位精度约 ${accText}，可能不准；可到开阔处点 📍 重试`);
+      showToast(`定位精度约 ${accText}，可能不准`, { type: 'error', ms: 6000 });
+    }
+    loadAllWeather();
+    fetchCityName(lat, lon).then(name => {
+      if (userChoseCity || !name) return;
+      // 期间若已有更新坐标，丢弃这次反查结果，避免旧地名覆盖新定位
+      if (Math.abs(currentLat - lat) > 1e-6 || Math.abs(currentLon - lon) > 1e-6) return;
+      currentCityName = name;
+      cityNameEl.innerText = name;
+      // 低精度坐标不写入 lastCity / 最近，避免把错城固化下来
+      if (isExact) {
+        try {
+          localStorage.setItem('lastCity', JSON.stringify({ lat, lon, name }));
+        } catch (e) { /* 忽略 */ }
+        pushRecent({ lat, lon, name });
+      }
+    }).catch(() => { /* 城市名反查失败不影响天气 */ });
+  };
+
+  // 兜底：非主动定位时才用上次城市/IP；主动点 📍 时宁可提示失败也不冒充
+  const tryFallbacks = (err) => {
+    if (accepted || userChoseCity || fallbackShown) return;
+    fallbackShown = true;
+    console.warn('GPS 定位未成功，启用兜底:', err);
+    if (fresh) {
+      cityNameEl.innerText = '📍 未获取精确位置，请重试或手动搜索';
+      setLocHint('未获取精确位置：请允许定位或到开阔处重试');
+      weatherLoaded = false;
+      showToast('未获取精确位置：请允许浏览器定位，或到开阔处点 📍 重试', { type: 'error', ms: 8000 });
+      return;
+    }
+    if (fallbackToLastCity()) {
+      setLocHint('未获取 GPS，当前显示上次城市');
+      showToast('未获取 GPS，已显示上次城市', { type: 'error', ms: 5000 });
+      return;
+    }
+    cityNameEl.innerText = '定位中（网络）...';
+    getIpLocation(() => accepted || userChoseCity).then(ok => {
+      if (accepted || userChoseCity) return;
+      if (!ok) {
         cityNameEl.innerText = '📍 无法定位，请手动搜索';
+        setLocHint('无法定位：请允许定位或手动搜索城市');
         weatherLoaded = false;
       }
     }).catch(() => {
-      if (userChoseCity) return;
-      if (!fallbackToLastCity()) {
-        cityNameEl.innerText = '📍 无法定位，请手动搜索';
-        weatherLoaded = false;
-      }
+      if (accepted || userChoseCity) return;
+      cityNameEl.innerText = '📍 无法定位，请手动搜索';
+      setLocHint('无法定位：请允许定位或手动搜索城市');
+      weatherLoaded = false;
     });
   };
 
-  // 总看门狗：权限弹窗一直未处理 / 回调丢失时兜底
+  // 总看门狗：权限弹窗挂起 / 回调丢失时先给结果，但不终止 GPS 监听，
+  // 真 GPS 稍后到达时仍可覆盖兜底城市。
   watchdogTimer = setTimeout(() => {
-    if (!settled) tryFallbacks(new Error('定位看门狗超时'));
+    if (accepted || userChoseCity) return;
+    if (bestPos) {
+      // 15s 仍无高精度：先用当前最好结果（带精度提示），继续等更好的 GPS
+      applyPos(bestPos, true);
+      return;
+    }
+    tryFallbacks(new Error('定位看门狗超时'));
   }, LOCATE_WATCHDOG_MS);
 
   if (!navigator.geolocation) {
@@ -813,52 +967,55 @@ function getCurrentPosition() {
     return;
   }
 
-  navigator.geolocation.getCurrentPosition(
-    (pos) => {
-      if (settled || userChoseCity) return;
-      settled = true;
-      clearWatchdog();
-      try {
-        currentLat = pos.coords.latitude;
-        currentLon = pos.coords.longitude;
-      } catch (e) {
-        tryFallbacks(e);
-        return;
+  const onPos = (pos) => {
+    if (userChoseCity) { cleanup(); return; }
+    const acc = accuracyOf(pos);
+    // 精度太差（常见于 IP/基站粗定位）直接忽略，避免一上来就锁死到错城
+    if (acc != null && acc > LOCATE_USABLE_ACCURACY) return;
+    if (acc == null || acc <= LOCATE_GOOD_ACCURACY) {
+      applyPos(pos, true);
+      return;
+    }
+    if (!bestPos || acc < bestAcc) {
+      bestPos = pos;
+      bestAcc = acc;
+    }
+  };
+
+  const onError = (err) => {
+    if (accepted || userChoseCity) return;
+    // 明确拒绝权限：没有 GPS 可用，停止监听
+    if (err && err.code === 1) {
+      cleanup();
+      if (fresh) {
+        showPermissionHelp();
+      } else if (!restoreLastCity()) {
+        showPermissionHelp();
+      } else {
+        setLocHint('定位权限被拒绝，当前显示上次城市');
+        showToast('定位权限被拒绝，已显示上次城市', { type: 'error', ms: 6000 });
       }
-      // 先立刻出结果，反查城市名不阻塞首屏（safeFetchJson 自带超时）
-      currentCityName = '当前位置';
-      cityNameEl.innerText = currentCityName;
-      weatherLoaded = true;
-      loadAllWeather();
-      fetchCityName(currentLat, currentLon).then(name => {
-        if (userChoseCity) return;
-        if (name) {
-          currentCityName = name;
-          cityNameEl.innerText = currentCityName;
-          try {
-            localStorage.setItem('lastCity', JSON.stringify({ lat: currentLat, lon: currentLon, name: currentCityName }));
-          } catch (e) { /* 忽略 */ }
-          pushRecent({ lat: currentLat, lon: currentLon, name: currentCityName });
-        }
-      }).catch(() => { /* 城市名反查失败不影响天气 */ });
-      const firstLat = currentLat, firstLon = currentLon;
-      navigator.geolocation.getCurrentPosition(
-        (pos2) => {
-          if (userChoseCity) return;
-          const dLat = Math.abs(pos2.coords.latitude - firstLat);
-          const dLon = Math.abs(pos2.coords.longitude - firstLon);
-          if (dLat < 0.001 && dLon < 0.001) return;
-          currentLat = pos2.coords.latitude;
-          currentLon = pos2.coords.longitude;
-          loadAllWeather();
-        },
-        () => {},
-        { enableHighAccuracy: true, timeout: 15000, maximumAge: 60000 }
-      );
-    },
-    tryFallbacks,
-    { enableHighAccuracy: false, timeout: 8000, maximumAge: 60000 }
-  );
+      return;
+    }
+    // 超时/暂不可用：保留监听，由看门狗决定是否兜底
+  };
+
+  try {
+    // 首次即高精度：低精度网络定位常落到运营商出口 IP / 邻市，是「定位到别城」的主因
+    watchId = navigator.geolocation.watchPosition(onPos, onError, {
+      enableHighAccuracy: true,
+      timeout: 10000,
+      maximumAge: 0
+    });
+  } catch (e) {
+    tryFallbacks(e);
+    return;
+  }
+
+  // 限定监听总时长，避免后台长期占用定位
+  hardStopTimer = setTimeout(() => {
+    if (!exact) cleanup();
+  }, LOCATE_WATCHDOG_MS + 15000);
 }
 
 // ========== 核心加载 ==========
@@ -875,12 +1032,81 @@ async function fetchAqi(base, lat, lon, force) {
   }
 }
 
+// 统一渲染（网络加载与本地重渲染共用；单块异常不拖垮整页）
+function renderPayload(p) {
+  const safeRender = (label, fn, ...args) => {
+    try { fn(...args); } catch (e) { console.error(label, e); }
+  };
+  safeRender('renderCurrentWeather', renderCurrentWeather, p.nowData, p.dailyData);
+  safeRender('renderHourly', renderHourly, p.hourlyData);
+  safeRender('renderDaily', renderDaily, p.dailyData);
+  safeRender('renderAqi', renderAqi, p.aqiData);
+  safeRender('renderWarning', renderWarning, p.warningData);
+  safeRender('renderIndices', renderIndices, p.indicesData);
+  safeRender('renderMinutely', renderMinutely, p.minutelyData, p.coords);
+  safeRender('updateAttribution', updateAttribution, p.nowData, p.hourlyData, p.dailyData, p.aqiData, p.warningData);
+}
+
+// 单位切换等本地操作：优先复用上次数据，避免重复请求
+function rerenderLastPayload() {
+  if (lastPayload) {
+    renderPayload(lastPayload);
+    return true;
+  }
+  if (weatherLoaded) loadAllWeather(false);
+  return false;
+}
+
+function setLoadingUI(on) {
+  if (!refreshBtn) return;
+  refreshBtn.disabled = !!on;
+  refreshBtn.classList.toggle('spinning', !!on);
+  refreshBtn.setAttribute('aria-busy', on ? 'true' : 'false');
+}
+
+function fmtClock(ts) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+// 上次成功数据落本地，网络全失败时按坐标校验后兜底展示
+const LAST_PAYLOAD_KEY = 'last_weather_payload';
+function saveLastPayload(p) {
+  try {
+    localStorage.setItem(LAST_PAYLOAD_KEY, JSON.stringify({
+      at: Date.now(), lat: currentLat, lon: currentLon, name: currentCityName, data: p
+    }));
+  } catch (e) { /* 超配额/隐私模式忽略 */ }
+}
+function restoreSavedPayload() {
+  try {
+    const raw = localStorage.getItem(LAST_PAYLOAD_KEY);
+    if (!raw) return false;
+    const saved = JSON.parse(raw);
+    if (!saved || !saved.data || saved.lat == null || saved.lon == null) return false;
+    // 坐标必须接近当前城市（约 5km），避免展示别城的旧数据
+    if (Math.abs(saved.lat - currentLat) > 0.05 || Math.abs(saved.lon - currentLon) > 0.05) return false;
+    lastPayload = saved.data;
+    renderPayload(saved.data);
+    if (saved.name) {
+      currentCityName = saved.name;
+      cityNameEl.innerText = saved.name;
+    }
+    if (updatedAtEl) updatedAtEl.textContent = `离线数据 ${fmtClock(saved.at || Date.now())}`;
+    return true;
+  } catch (e) {
+    return false;
+  }
+}
+
 async function loadAllWeather(force) {
   if (inQuotaCooldown() && force) {
     showToast('仍在 429 冷却中，请稍候再刷新', { type: 'error', ms: 3000 });
     return;
   }
   const mySeq = ++loadSeq;
+  activeLoads++;
+  setLoadingUI(true);
   showLoading();
   cacheHitThisLoad = false;
   cacheHitAt = 0;
@@ -955,39 +1181,39 @@ async function loadAllWeather(force) {
       const codes = core.map(errCode).join('/');
       const sampleMsg = (nowData && (nowData.msg || (nowData.error && nowData.error.title))) || '';
       console.error('核心天气接口失败:', { nowData, hourlyData, dailyData, warningData });
+      if (restoreSavedPayload()) {
+        showToast('网络异常，已显示上次数据', { type: 'error', ms: 5000 });
+        lastRefreshTime = Date.now();
+        return;
+      }
       const detail = sampleMsg ? `（${codes}：${sampleMsg}）` : `（${codes}）`;
       showToast(`天气数据加载失败，请检查网络或配置${detail}`, { type: 'error', ms: 6000 });
-      // 仍渲染各块（safeRender），便于分段自诊
+      // 仍渲染各块（renderPayload），便于分段自诊
     }
 
-    // 每个渲染单独兜底：单块数据异常不能整页报「加载失败」
-    const safeRender = (label, fn, ...args) => {
-      try { fn(...args); } catch (e) { console.error(label, e); }
-    };
-    safeRender('renderCurrentWeather', renderCurrentWeather, nowData, dailyData);
-    safeRender('renderHourly', renderHourly, hourlyData);
-    safeRender('renderDaily', renderDaily, dailyData);
-    safeRender('renderAqi', renderAqi, aqiData);
-    safeRender('renderWarning', renderWarning, warningData);
-    safeRender('renderIndices', renderIndices, indicesData);
-    safeRender('renderMinutely', renderMinutely, minutelyData, coords);
-    safeRender('updateAttribution', updateAttribution, nowData, hourlyData, dailyData, aqiData, warningData);
+    const payload = { nowData, hourlyData, dailyData, aqiData, warningData, indicesData, minutelyData, coords };
+    if (coreAllBad) {
+      // 全失败不写入本地，避免把错误数据当成"上次数据"反复回放
+      lastPayload = null;
+    } else {
+      lastPayload = payload;
+      saveLastPayload(payload);
+    }
+    renderPayload(payload);
 
     lastRefreshTime = Date.now();
     try {
-      const t = new Date();
       if (updatedAtEl) {
-        updatedAtEl.textContent = `更新于 ${String(t.getHours()).padStart(2, '0')}:${String(t.getMinutes()).padStart(2, '0')}`;
+        updatedAtEl.textContent = (cacheHitThisLoad && cacheHitAt)
+          ? `缓存于 ${fmtClock(cacheHitAt)}`
+          : `更新于 ${fmtClock(Date.now())}`;
       }
       if (cacheBadge) {
         if (cacheHitThisLoad) {
           cacheBadge.style.display = '';
-          if (cacheHitAt) {
-            const d = new Date(cacheHitAt);
-            cacheBadge.textContent = `缓存 ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-          } else {
-            cacheBadge.textContent = '缓存';
-          }
+          cacheBadge.textContent = cacheHitAt
+            ? `缓存 ${fmtClock(cacheHitAt)} · 点此刷新`
+            : '缓存 · 点此刷新';
         } else {
           cacheBadge.style.display = 'none';
         }
@@ -1001,6 +1227,8 @@ async function loadAllWeather(force) {
     const detail = error && error.message ? `（${error.message}）` : '';
     showToast(`天气数据加载失败，请检查网络或配置${detail}`, { type: 'error', ms: 6000 });
   } finally {
+    activeLoads = Math.max(0, activeLoads - 1);
+    if (activeLoads === 0) setLoadingUI(false);
     if (mySeq === loadSeq) {
       hideLoading();
     }
@@ -1078,13 +1306,22 @@ function renderHourly(data) {
     const iconCode = h.condition ? h.condition.code : '';
     const div = document.createElement('div');
     div.className = 'hour-item';
-    div.title = `${condText} · ${windLabel(h.wind)} · 降水 ${pop}% · 雨量 ${precipMm} mm`;
+    div.tabIndex = 0;
+    div.setAttribute('role', 'button');
+    const hourDetail = `${displayHour} · ${condText || '--'} · ${temp}° · ${windLabel(h.wind)} · 降水 ${pop}% · 雨量 ${precipMm} mm`;
+    div.title = hourDetail;
+    div.setAttribute('aria-label', hourDetail);
     div.innerHTML = `
       <div class="hour-time">${esc(displayHour)}</div>
       <div class="hour-icon">${getWeatherIcon(iconCode)}</div>
       <div class="hour-temp">${esc(temp)}</div>
       <div class="hour-rain">💧${esc(pop)}%</div>
     `;
+    const showDetail = () => showToast(hourDetail, { ms: 4000 });
+    div.addEventListener('click', showDetail);
+    div.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); showDetail(); }
+    });
     hourlyContainer.appendChild(div);
   });
 }
@@ -1106,8 +1343,13 @@ function renderDaily(data) {
     }
     const day = d.daytime || {};
     const night = d.nighttime || {};
+    const item = document.createElement('div');
+    item.className = 'daily-item';
     const row = document.createElement('div');
     row.className = 'daily-row';
+    row.tabIndex = 0;
+    row.setAttribute('role', 'button');
+    row.setAttribute('aria-expanded', 'false');
     const iconCode = day.condition ? day.condition.code : '';
     const weatherText = day.condition ? day.condition.text : '';
     const nightText = night.condition ? night.condition.text : '';
@@ -1115,26 +1357,69 @@ function renderDaily(data) {
     const humidity = pct(day.humidity);
     const sunrise = d.astro ? hhmm(d.astro.sunrise) : '';
     const sunset = d.astro ? hhmm(d.astro.sunset) : '';
-    const tooltip = [
-      nightText ? `夜间 ${nightText}` : '',
-      pop != null ? `降水概率 ${pop}%` : '',
-      d.uvIndexMax != null ? `紫外线 ${d.uvIndexMax}` : '',
-      humidity != null ? `湿度 ${humidity}%` : '',
-      sunrise && sunset ? `日出 ${sunrise} · 日落 ${sunset}` : '',
-      day.wind ? `${windLabel(day.wind)}` : ''
-    ].filter(Boolean).join(' · ');
-    if (tooltip) row.title = tooltip;
     const tempMax = d.temperatureMax ? fmtTemp(d.temperatureMax.value) : '--';
     const tempMin = d.temperatureMin ? fmtTemp(d.temperatureMin.value) : '--';
+
+    const metaBits = [];
+    if (pop != null) metaBits.push(`💧${pop}%`);
+    if (nightText && nightText !== weatherText) metaBits.push(`夜间 ${nightText}`);
     row.innerHTML = `
       <div class="daily-date">${esc(dateDisplay)}</div>
       <div class="daily-icon">${getWeatherIcon(iconCode)}</div>
-      <div class="daily-text"></div>
+      <div class="daily-text"><span class="daily-desc"></span><div class="daily-meta"></div></div>
       <div class="daily-temp">${esc(tempMax)} / ${esc(tempMin)}</div>
     `;
-    row.querySelector('.daily-text').textContent = weatherText;
-    dailyContainer.appendChild(row);
+    row.querySelector('.daily-desc').textContent = weatherText;
+    row.querySelector('.daily-meta').textContent = metaBits.join(' · ');
+
+    const detail = document.createElement('div');
+    detail.className = 'daily-detail';
+    const lines = [
+      `白天：${weatherText || '--'}　夜间：${nightText || '--'}`,
+      `降水概率：${pop != null ? pop + '%' : '--'}　湿度：${humidity != null ? humidity + '%' : '--'}${d.uvIndexMax != null ? `　紫外线：${d.uvIndexMax}` : ''}`,
+      `${sunrise && sunset ? `日出 ${sunrise}　日落 ${sunset}` : '日出日落：--'}`,
+      `风：${day.wind ? windLabel(day.wind) : '--'}`
+    ];
+    detail.textContent = lines.join('\n');
+    detail.style.whiteSpace = 'pre-line';
+
+    const toggle = () => {
+      const open = item.classList.toggle('open');
+      row.setAttribute('aria-expanded', open ? 'true' : 'false');
+    };
+    row.addEventListener('click', toggle);
+    row.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); toggle(); }
+    });
+
+    item.appendChild(row);
+    item.appendChild(detail);
+    dailyContainer.appendChild(item);
   });
+}
+
+const AQI_LEVELS = [
+  { max: 50, label: '优', color: '#15803d' },
+  { max: 100, label: '良', color: '#a16207' },
+  { max: 150, label: '轻度污染', color: '#c2410c' },
+  { max: 200, label: '中度污染', color: '#b91c1c' },
+  { max: 300, label: '重度污染', color: '#7e22ce' },
+  { max: Infinity, label: '严重污染', color: '#7f1d1d' }
+];
+function aqiLevelByValue(v) {
+  if (v == null || isNaN(v)) return null;
+  return AQI_LEVELS.find(l => v <= l.max) || AQI_LEVELS[AQI_LEVELS.length - 1];
+}
+function aqiLevelFromCategory(cat) {
+  const c = String(cat || '').trim().toLowerCase();
+  if (!c) return null;
+  if (/优|excellent/.test(c)) return AQI_LEVELS[0];
+  if (/良|good/.test(c)) return AQI_LEVELS[1];
+  if (/轻度|sensitive/.test(c)) return AQI_LEVELS[2];
+  if (/重度|very unhealthy/.test(c)) return AQI_LEVELS[4];
+  if (/中度|unhealthy/.test(c)) return AQI_LEVELS[3];
+  if (/严重|hazard/.test(c)) return AQI_LEVELS[5];
+  return null;
 }
 
 function renderAqi(data) {
@@ -1143,6 +1428,7 @@ function renderAqi(data) {
     aqiEl.style.color = '';
     aqiEl.style.padding = '';
     aqiEl.style.borderRadius = '';
+    aqiEl.removeAttribute('title');
   };
   if (!data || data.code === 'network_error') {
     resetAqiStyle();
@@ -1170,7 +1456,7 @@ function renderAqi(data) {
     return;
   }
 
-  let aqi = null, category = '', color = null;
+  let aqi = null, category = '';
   if (data.indexes && data.indexes.length > 0) {
     const target = data.indexes.find(i => i.code === 'cn-mee')
       || data.indexes.find(i => i.code === 'us-epa')
@@ -1179,7 +1465,6 @@ function renderAqi(data) {
     if (target) {
       aqi = target.aqi;
       category = target.category || '';
-      color = target.color || null;
     }
   }
 
@@ -1188,18 +1473,18 @@ function renderAqi(data) {
     aqiEl.innerText = '暂不可用';
     return;
   }
-  aqiEl.innerText = `${aqi}${category ? ` (${category})` : ''}`;
-  if (color) {
-    let cssColor = color;
-    if (typeof color === 'object' && color.red != null) {
-      const { red, green, blue, alpha = 1 } = color;
-      cssColor = `rgba(${red}, ${green}, ${blue}, ${alpha})`;
-    }
-    aqiEl.style.background = cssColor;
+  const level = aqiLevelFromCategory(category) || aqiLevelByValue(aqi);
+  aqiEl.removeAttribute('title');
+  if (level) {
+    aqiEl.innerText = `${aqi} ${level.label}`;
+    aqiEl.style.background = level.color;
     aqiEl.style.color = '#fff';
     aqiEl.style.padding = '1px 8px';
     aqiEl.style.borderRadius = '12px';
+  } else {
+    aqiEl.innerText = `${aqi}${category ? ` (${category})` : ''}`;
   }
+  if (category) aqiEl.title = `原始分级：${category}`;
 }
 
 const SEVERITY_CN = {
@@ -1219,13 +1504,12 @@ const SEVERITY_COLOR = {
 
 function renderWarning(data) {
   if (isApiError(data)) {
-    alertCard.style.display = 'block';
+    // 失败不常驻占位：隐藏卡片，非网络错误时用轻提示告知
+    alertCard.style.display = 'none';
     alertContent.innerHTML = '';
-    const fail = document.createElement('div');
-    fail.textContent = data.code === 'network_error'
-      ? '预警获取失败（网络错误），请点刷新重试'
-      : `预警获取失败（${data.code || '未知错误'}），请点刷新重试`;
-    alertContent.appendChild(fail);
+    if (data && data.code !== 'network_error') {
+      showToast(`预警获取失败（${data.code || '未知错误'}）`, { ms: 3000 });
+    }
     return;
   }
   const zero = data.metadata && data.metadata.zeroResult === true;
@@ -1319,7 +1603,19 @@ function minutelyUnsupportedReason(coords, data) {
 }
 
 function renderMinutely(data, coords) {
+  const clearMinutely = () => {
+    minutelyCard.style.display = 'none';
+    minutelyContainer.innerHTML = '';
+    minutelyAxis.innerHTML = '';
+    minutelySummary.textContent = '';
+  };
   if (isApiError(data)) {
+    const code = data && data.code != null ? String(data.code) : '';
+    // 无覆盖/无订阅（403/404/400）时整卡隐藏，避免常驻一条错误占地方
+    if (code === '403' || code === '404' || code === '400') {
+      clearMinutely();
+      return;
+    }
     minutelyCard.style.display = 'block';
     minutelyContainer.innerHTML = '';
     minutelyAxis.innerHTML = '';
@@ -1328,12 +1624,14 @@ function renderMinutely(data, coords) {
     return;
   }
   if (!data.minutely || data.minutely.length === 0) {
+    if (outOfChina(currentLat, currentLon)) {
+      clearMinutely();
+      return;
+    }
     minutelyCard.style.display = 'block';
     minutelyContainer.innerHTML = '';
     minutelyAxis.innerHTML = '';
-    minutelySummary.textContent = outOfChina(currentLat, currentLon)
-      ? '该地区暂不支持分钟级降水预报（仅限中国大陆）'
-      : '暂无分钟级降水数据';
+    minutelySummary.textContent = '暂无分钟级降水数据';
     return;
   }
   minutelyCard.style.display = 'block';
@@ -1436,17 +1734,87 @@ function hideLoading() {
   });
 }
 
+// ========== 弹窗焦点管理 ==========
+function getFocusable(container) {
+  return Array.from(container.querySelectorAll(
+    'a[href],button:not([disabled]),input:not([disabled]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex="-1"])'
+  )).filter(el => !el.hidden && (el.offsetWidth > 0 || el.offsetHeight > 0 || el === document.activeElement));
+}
+function openDialog(overlay) {
+  if (!overlay) return;
+  if (!overlay.classList.contains('active')) {
+    overlay._prevFocus = document.activeElement;
+    overlay.classList.add('active');
+  }
+  const panel = overlay.querySelector('.settings-panel') || overlay;
+  if (overlay._keyHandler) overlay.removeEventListener('keydown', overlay._keyHandler);
+  overlay._keyHandler = (e) => {
+    if (e.key !== 'Tab') return;
+    const list = getFocusable(panel);
+    if (!list.length) return;
+    const first = list[0];
+    const last = list[list.length - 1];
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
+  overlay.addEventListener('keydown', overlay._keyHandler);
+  setTimeout(() => {
+    if (!overlay.classList.contains('active')) return;
+    const list = getFocusable(panel);
+    const preferred = panel.querySelector('input:not([type="hidden"]):not([disabled])') || list[0];
+    if (preferred && preferred.focus) preferred.focus();
+  }, 30);
+}
+function closeDialog(overlay) {
+  if (!overlay) return;
+  overlay.classList.remove('active');
+  if (overlay._keyHandler) {
+    overlay.removeEventListener('keydown', overlay._keyHandler);
+    overlay._keyHandler = null;
+  }
+  const prev = overlay._prevFocus;
+  overlay._prevFocus = null;
+  if (prev && typeof prev.focus === 'function' && document.contains(prev)) prev.focus();
+}
+
+// ========== 小屏"更多"菜单 / 离线状态 ==========
+function syncMoreLabels() {
+  if (moreUnitLabel) moreUnitLabel.textContent = tempUnitLabel();
+  if (moreThemeLabel) moreThemeLabel.textContent = getTheme() === 'dark' ? '☀️' : '🌙';
+}
+function closeMoreMenu() {
+  if (!moreMenu) return;
+  moreMenu.hidden = true;
+  if (moreBtn) moreBtn.setAttribute('aria-expanded', 'false');
+}
+function openMoreMenu() {
+  if (!moreMenu) return;
+  syncMoreLabels();
+  if (moreInstall) moreInstall.hidden = !(installPromptAvailable || manualInstallAvailable);
+  moreMenu.hidden = false;
+  if (moreBtn) moreBtn.setAttribute('aria-expanded', 'true');
+}
+function updateOnlineStatus() {
+  if (!offlineBanner) return;
+  offlineBanner.hidden = navigator.onLine;
+}
+
 // ========== 设置面板 ==========
 function openSettings() {
   apiHostInput.value = getQweatherHost();
   apiKeyInput.value = getQweatherKey();
   if (settingsError) settingsError.classList.remove('show');
   if (settingsSuccess) settingsSuccess.classList.remove('show');
-  settingsOverlay.classList.add('active');
+  openDialog(settingsOverlay);
 }
 
 function closeSettings() {
-  settingsOverlay.classList.remove('active');
+  closeDialog(settingsOverlay);
 }
 
 async function saveSettings() {
@@ -1557,6 +1925,7 @@ function init() {
     themeToggleBtn.textContent = getTheme() === 'dark' ? '☀️' : '🌙';
     themeToggleBtn.setAttribute('aria-label', getTheme() === 'dark' ? '切换到浅色模式' : '切换到深色模式');
   }
+  syncMoreLabels();
 
   const hasConfig = getQweatherHost() && getQweatherKey();
   if (!hasConfig) {
@@ -1591,22 +1960,17 @@ function init() {
     userChoseCity = false;
     localStorage.removeItem('userChoseCity');
     cityNameEl.innerText = '定位中...';
+    setLocHint('');
     weatherLoaded = false;
-    getCurrentPosition();
+    getCurrentPosition({ fresh: true });
   };
 
-  // 搜索：防抖 + Enter（优化 #10）
+  // 搜索：显式触发（Enter / 按钮），避免边输入边请求烧配额
   searchBtn.onclick = () => searchCity(searchInput.value.trim());
-  searchInput.addEventListener('input', () => {
-    hideSearchError();
-    clearTimeout(searchDebounceTimer);
-    const q = searchInput.value.trim();
-    if (q.length < 2) return;
-    searchDebounceTimer = setTimeout(() => searchCity(q), 500);
-  });
+  searchInput.addEventListener('input', hideSearchError);
   searchInput.addEventListener('keydown', (e) => {
     if (e.key === 'Enter') {
-      clearTimeout(searchDebounceTimer);
+      e.preventDefault();
       searchCity(searchInput.value.trim());
     }
   });
@@ -1629,42 +1993,47 @@ function init() {
     };
   }
 
-  // °C/°F 切换（优化 #8）
+  // °C/°F 切换（本地重渲染，不重复打 API）
   if (unitToggleBtn) {
     unitToggleBtn.onclick = () => {
       setTempUnit(getTempUnit() === 'c' ? 'f' : 'c');
       unitToggleBtn.textContent = tempUnitLabel();
-      if (weatherLoaded) loadAllWeather(false); // 本地重渲染即可，但数据可能缓存
+      syncMoreLabels();
+      rerenderLastPayload();
     };
   }
-  // 深色模式（优化 #8）
+  // 深色模式
   if (themeToggleBtn) {
     themeToggleBtn.onclick = () => {
       const next = getTheme() === 'dark' ? 'light' : 'dark';
       setTheme(next);
       themeToggleBtn.textContent = next === 'dark' ? '☀️' : '🌙';
       themeToggleBtn.setAttribute('aria-label', next === 'dark' ? '切换到浅色模式' : '切换到深色模式');
+      syncMoreLabels();
     };
   }
 
-  // 城市面板（优化 #9）
+  // 城市面板（焦点可管理弹窗）
   if (citiesBtn && citiesPanel) {
     citiesBtn.onclick = () => {
       const open = !citiesPanel.classList.contains('active');
-      if (open) renderCitiesPanel();
-      citiesPanel.classList.toggle('active', open);
+      if (open) {
+        renderCitiesPanel();
+        openDialog(citiesPanel);
+      } else {
+        closeDialog(citiesPanel);
+      }
       citiesBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     };
-    const citiesCloseBtn = document.getElementById('citiesCloseBtn');
     if (citiesCloseBtn) {
       citiesCloseBtn.onclick = () => {
-        citiesPanel.classList.remove('active');
+        closeDialog(citiesPanel);
         citiesBtn.setAttribute('aria-expanded', 'false');
       };
     }
     citiesPanel.addEventListener('click', (e) => {
       if (e.target === citiesPanel) {
-        citiesPanel.classList.remove('active');
+        closeDialog(citiesPanel);
         citiesBtn.setAttribute('aria-expanded', 'false');
       }
     });
@@ -1676,34 +2045,107 @@ function init() {
   settingsOverlay.addEventListener('click', (e) => {
     if (e.target === settingsOverlay) closeSettings();
   });
-  cityPickerCancelBtn.onclick = () => cityPickerOverlay.classList.remove('active');
+  cityPickerCancelBtn.onclick = () => closeDialog(cityPickerOverlay);
   cityPickerOverlay.addEventListener('click', (e) => {
-    if (e.target === cityPickerOverlay) cityPickerOverlay.classList.remove('active');
+    if (e.target === cityPickerOverlay) closeDialog(cityPickerOverlay);
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
       closeSettings();
-      cityPickerOverlay.classList.remove('active');
-      if (citiesPanel) citiesPanel.classList.remove('active');
+      closeDialog(cityPickerOverlay);
+      if (citiesPanel) {
+        closeDialog(citiesPanel);
+        if (citiesBtn) citiesBtn.setAttribute('aria-expanded', 'false');
+      }
+      closeMoreMenu();
     }
   });
 
-  // 安装引导
+  // 跟随系统深浅色（用户未手动选择时实时响应）
+  if (window.matchMedia) {
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onMq = () => {
+      if (hasThemeOverride()) return;
+      applyTheme();
+      if (themeToggleBtn) {
+        themeToggleBtn.textContent = getTheme() === 'dark' ? '☀️' : '🌙';
+        themeToggleBtn.setAttribute('aria-label', getTheme() === 'dark' ? '切换到浅色模式' : '切换到深色模式');
+      }
+      syncMoreLabels();
+    };
+    if (mq.addEventListener) mq.addEventListener('change', onMq);
+    else if (mq.addListener) mq.addListener(onMq);
+  }
+
+  // 离线横幅
+  updateOnlineStatus();
+  window.addEventListener('online', () => {
+    updateOnlineStatus();
+    if (weatherLoaded && getQweatherHost() && getQweatherKey() && !inQuotaCooldown()) {
+      throttledUserLoad(false);
+    }
+  });
+  window.addEventListener('offline', updateOnlineStatus);
+
+  // 小屏"更多"菜单
+  if (moreBtn && moreMenu) {
+    moreBtn.onclick = (e) => {
+      e.stopPropagation();
+      if (moreMenu.hidden) openMoreMenu();
+      else closeMoreMenu();
+    };
+    moreMenu.addEventListener('click', (e) => {
+      const item = e.target.closest('[data-more]');
+      if (!item) return;
+      closeMoreMenu();
+      if (moreBtn) moreBtn.focus();
+      const kind = item.getAttribute('data-more');
+      if (kind === 'unit' && unitToggleBtn) unitToggleBtn.click();
+      else if (kind === 'theme' && themeToggleBtn) themeToggleBtn.click();
+      else if (kind === 'cities' && citiesBtn) citiesBtn.click();
+      else if (kind === 'install' && installBtn) installBtn.click();
+      syncMoreLabels();
+    });
+    document.addEventListener('click', (e) => {
+      if (!moreMenu.hidden && !moreMenu.contains(e.target) && e.target !== moreBtn) closeMoreMenu();
+    });
+  }
+
+  // 安装引导（Android/Chrome 走 prompt；iOS 给出"添加到主屏幕"说明）
   let deferredPrompt = null;
+  const isIOS = /iphone|ipad|ipod/i.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  const isStandalone = (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches)
+    || navigator.standalone === true;
+  manualInstallAvailable = isIOS && !isStandalone;
+
+  const showInstallButton = () => {
+    if (installBtn) installBtn.style.display = 'flex';
+  };
   window.addEventListener('beforeinstallprompt', (e) => {
     e.preventDefault();
     deferredPrompt = e;
-    installBtn.style.display = 'flex';
+    installPromptAvailable = true;
+    showInstallButton();
   });
+  if (manualInstallAvailable) showInstallButton();
   installBtn.onclick = async () => {
-    if (!deferredPrompt) return;
-    deferredPrompt.prompt();
-    await deferredPrompt.userChoice;
-    deferredPrompt = null;
-    installBtn.style.display = 'none';
+    if (deferredPrompt) {
+      deferredPrompt.prompt();
+      await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      installPromptAvailable = false;
+      installBtn.style.display = 'none';
+      return;
+    }
+    if (manualInstallAvailable) {
+      showToast('iPhone：用 Safari 打开 → 点底部「分享」→「添加到主屏幕」', { ms: 6000 });
+    }
   };
   window.addEventListener('appinstalled', () => {
     installBtn.style.display = 'none';
+    installPromptAvailable = false;
+    manualInstallAvailable = false;
   });
 
   startAutoRefresh();
